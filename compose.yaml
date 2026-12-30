@@ -1,23 +1,157 @@
+name: mongo-sharding-repl
+
+# У каждого узла свой том. Узлы одного шарда используют общее имя replica set.
+x-shard1: &shard1
+  image: mongo:7.0
+  command: [mongod, --shardsvr, --replSet, shard1, --port, "27018", --bind_ip_all, --wiredTigerCacheSizeGB, "0.25"]
+
+x-shard2: &shard2
+  image: mongo:7.0
+  command: [mongod, --shardsvr, --replSet, shard2, --port, "27018", --bind_ip_all, --wiredTigerCacheSizeGB, "0.25"]
+
 services:
-  mongodb1:
-    container_name: mongodb1
-    image: dh-mirror.gitverse.ru/mongo:latest
+  configsvr:
+    image: mongo:7.0
+    command: [mongod, --configsvr, --replSet, cfgRS, --port, "27019", --bind_ip_all, --dbpath, /data/configdb, --wiredTigerCacheSizeGB, "0.25"]
     volumes:
-      - mongodb1_data_container:/data/db
+      - cfg:/data/configdb
+
+  shard1-1:
+    <<: *shard1
+    volumes: [s11:/data/db]
+  shard1-2:
+    <<: *shard1
+    volumes: [s12:/data/db]
+  shard1-3:
+    <<: *shard1
+    volumes: [s13:/data/db]
+
+  shard2-1:
+    <<: *shard2
+    volumes: [s21:/data/db]
+  shard2-2:
+    <<: *shard2
+    volumes: [s22:/data/db]
+  shard2-3:
+    <<: *shard2
+    volumes: [s23:/data/db]
+
+  # Дожидаемся готовности всех mongod и запускаем выборы PRIMARY.
+  rs-init:
+    image: mongo:7.0
+    depends_on: [configsvr, shard1-1, shard1-2, shard1-3, shard2-1, shard2-2, shard2-3]
+    entrypoint: [mongosh, --quiet, --nodb, --eval]
+    command:
+      - |
+        function waitFor(check, error) {
+          const deadline = Date.now() + 180000;
+          while (!check()) {
+            if (Date.now() > deadline) throw new Error(error);
+            sleep(1000);
+          }
+        }
+
+        function connectNode(host) {
+          const uri = "mongodb://" + host + "/?directConnection=true&serverSelectionTimeoutMS=2000";
+          let admin;
+          waitFor(() => {
+            try {
+              admin = new Mongo(uri).getDB("admin");
+              return admin.runCommand({ping: 1}).ok === 1;
+            } catch (e) { return false; }
+          }, "Недоступен " + host);
+          return admin;
+        }
+
+        function initSet(name, hosts, configsvr = false) {
+          const nodes = hosts.map(host => connectNode(host));
+          const admin = nodes[0];
+          try {
+            admin.runCommand({replSetGetStatus: 1});
+          } catch (e) {
+            if (e.code !== 94) throw e; // NotYetInitialized
+            const config = {_id: name, members: hosts.map((host, i) => ({_id: i, host}))};
+            if (configsvr) config.configsvr = true;
+            admin.runCommand({replSetInitiate: config});
+          }
+          waitFor(() => {
+            const s = admin.runCommand({replSetGetStatus: 1});
+            return s.ok && s.set === name && s.members.length === hosts.length &&
+              s.members.filter(m => m.stateStr === "PRIMARY").length === 1 &&
+              s.members.filter(m => m.stateStr === "SECONDARY").length === hosts.length - 1;
+          }, "Нет готовой группы " + name);
+          print(name + " готова: " + hosts.join(", "));
+        }
+
+        initSet("cfgRS", ["configsvr:27019"], true);
+        initSet("shard1", ["shard1-1:27018", "shard1-2:27018", "shard1-3:27018"]);
+        initSet("shard2", ["shard2-1:27018", "shard2-2:27018", "shard2-3:27018"]);
+
+  mongos:
+    image: mongo:7.0
+    command: [mongos, --configdb, cfgRS/configsvr:27019, --port, "27017", --bind_ip_all]
+    depends_on:
+      rs-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.hello().msg === 'isdbgrid' ? 0 : 1)"]
+      interval: 15s
+      start_period: 30s
+      start_interval: 3s
+      timeout: 10s
+      retries: 10
+
+  # Регистрируем группы целиком и шардируем пустую коллекцию до записи данных.
+  cluster-init:
+    image: mongo:7.0
+    depends_on:
+      mongos:
+        condition: service_healthy
+    entrypoint: [mongosh, --quiet, "mongodb://mongos:27017/admin", --eval]
+    command:
+      - |
+        const active = db.adminCommand({listShards: 1}).shards;
+        for (const name of ["shard1", "shard2"]) {
+          if (!active.some(s => s._id === name)) {
+            const hosts = [1, 2, 3].map(i => name + "-" + i + ":27018");
+            db.adminCommand({addShard: name + "/" + hosts.join(",")});
+          }
+        }
+        db.adminCommand({enableSharding: "somedb"});
+        db.adminCommand({
+          shardCollection: "somedb.helloDoc", key: {_id: "hashed"}
+        });
+
+        // Стабильные ObjectId и upsert исключают дубли при повторном запуске.
+        const docs = db.getSiblingDB("somedb").helloDoc;
+        const ops = Array.from({length: 1000}, (_, i) => ({
+          updateOne: {
+            filter: {_id: ObjectId(i.toString(16).padStart(24, "0"))},
+            update: {$$setOnInsert: {age: i, name: "ly" + i}},
+            upsert: true
+          }
+        }));
+        docs.bulkWrite(ops, {ordered: false, writeConcern: {w: "majority"}});
+        print("somedb.helloDoc: " + docs.countDocuments({}));
+        printjson(docs.aggregate([{$$collStats: {count: {}}}, {$$project: {shard: 1, count: 1}}]).toArray());
 
   pymongo_api:
-    container_name: pymongo_api
-    build: 
-      context: api_app
-      dockerfile: Dockerfile
+    image: kazhem/pymongo_api:1.0.0
+    platform: linux/amd64
     depends_on:
-      - mongodb1
+      cluster-init:
+        condition: service_completed_successfully
     ports:
-      - 8080:8080
+      - "127.0.0.1:8080:8080"
     environment:
-      MONGODB_URL: "mongodb://mongodb1"
+      MONGODB_URL: "mongodb://mongos:27017"
       MONGODB_DATABASE_NAME: "somedb"
 
-
 volumes:
-  mongodb1_data_container:
+  cfg:
+  s11:
+  s12:
+  s13:
+  s21:
+  s22:
+  s23:
